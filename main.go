@@ -1,197 +1,240 @@
 package main
 
 import (
+	// "bufio"
 	"bytes"
-	"compress/gzip"
-	"compress/zlib"
+	"context"
+	// "crypto/tls"
 	"encoding/json"
 	"fmt"
-	"html"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"os"
 	"strings"
-
-	"github.com/andybalholm/brotli"
+	"time"
 )
 
-// FlareSolverrRequest represents the JSON payload to send to FlareSolverr.
-type FlareSolverrRequest struct {
+type FLSReq struct {
 	Cmd        string `json:"cmd"`
 	URL        string `json:"url"`
 	MaxTimeout int    `json:"maxTimeout,omitempty"`
 }
 
-// FlareSolverrResponse represents the structure to parse FlareSolverr's response.
-type FlareSolverrResponse struct {
+type FLSResp struct {
+	Status   string `json:"status"`
+	Message  string `json:"message"`
 	Solution struct {
 		URL       string            `json:"url"`
 		Status    int               `json:"status"`
-		Cookies   []interface{}     `json:"cookies"`
+		Cookies   []any             `json:"cookies"`
 		UserAgent string            `json:"userAgent"`
 		Headers   map[string]string `json:"headers"`
 		Response  string            `json:"response"`
 	} `json:"solution"`
-	Status  string `json:"status"`
-	Message string `json:"message"`
-}
-
-func handler(flsEndpoint string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		// Check compression support in order of preference
-		acceptEncoding := r.Header.Get("Accept-Encoding")
-		var writer io.Writer = w
-		var closer io.Closer
-
-		switch {
-		case strings.Contains(acceptEncoding, "br"):
-			// Brotli compression
-			writer = brotli.NewWriter(w)
-			closer = writer.(io.Closer)
-			w.Header().Set("Content-Encoding", "br")
-		case strings.Contains(acceptEncoding, "gzip"):
-			// Gzip compression
-			writer = gzip.NewWriter(w)
-			closer = writer.(io.Closer)
-			w.Header().Set("Content-Encoding", "gzip")
-		case strings.Contains(acceptEncoding, "deflate"):
-			// Deflate compression
-			writer = zlib.NewWriter(w)
-			closer = writer.(io.Closer)
-			w.Header().Set("Content-Encoding", "deflate")
-		}
-
-		if closer != nil {
-			defer closer.Close()
-		}
-
-		// Ignore common browser requests
-		if r.URL.Path == "/favicon.ico" || r.URL.Path == "/robots.txt" {
-			log.Printf("Ignoring browser request: %s", r.URL.Path)
-			http.NotFound(w, r)
-			return
-		}
-
-		// Expect the request path to be "/<urlencoded URI>".
-		encoded := r.URL.Path[1:]
-		if encoded == "" {
-			log.Printf("Error: No URL provided in path")
-			http.Error(w, "No URL provided in path", http.StatusBadRequest)
-			return
-		}
-
-		// Decode the URL-encoded URI.
-		decodedURL, err := url.QueryUnescape(encoded)
-		if err != nil {
-			log.Printf("Error decoding URL '%s': %v", encoded, err)
-			http.Error(w, "Invalid URL encoding", http.StatusBadRequest)
-			return
-		}
-		log.Printf("Processing request for URL: %s", decodedURL)
-
-		// Create the JSON payload for FlareSolverr.
-		reqPayload := FlareSolverrRequest{
-			Cmd:        "request.get",
-			URL:        decodedURL,
-			MaxTimeout: 60000,
-		}
-		payloadBytes, err := json.Marshal(reqPayload)
-		if err != nil {
-			log.Printf("Error creating JSON payload: %v", err)
-			http.Error(w, "Error creating JSON payload", http.StatusInternalServerError)
-			return
-		}
-
-		// Send the POST request to the FlareSolverr endpoint.
-		log.Printf("Sending request to FlareSolverr: %s", flsEndpoint)
-		resp, err := http.Post(flsEndpoint, "application/json", bytes.NewBuffer(payloadBytes))
-		if err != nil {
-			log.Printf("Error querying FlareSolverr: %v", err)
-			http.Error(w, fmt.Sprintf("Error querying FlareSolverr: %v", err), http.StatusInternalServerError)
-			return
-		}
-		defer resp.Body.Close()
-
-		// Read the response body.
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			log.Printf("Error reading response from FlareSolverr: %v", err)
-			http.Error(w, "Error reading response from FlareSolverr", http.StatusInternalServerError)
-			return
-		}
-
-		// Parse the FlareSolverr response
-		var flsResp FlareSolverrResponse
-		if err := json.Unmarshal(body, &flsResp); err != nil {
-			log.Printf("Error parsing FlareSolverr response: %v", err)
-			http.Error(w, "Error parsing FlareSolverr response", http.StatusInternalServerError)
-			return
-		}
-
-		// Check if we have a valid response
-		if flsResp.Solution.Response == "" {
-			log.Printf("No response content received from FlareSolverr for URL: %s", decodedURL)
-			http.Error(w, "No response content available", http.StatusServiceUnavailable)
-			return
-		}
-
-		// Log the response status
-		log.Printf("Received response from FlareSolverr with status %d for URL: %s", flsResp.Solution.Status, decodedURL)
-
-		// Check if the response is XML/RSS
-		response := flsResp.Solution.Response
-		if strings.Contains(response, "&lt;?xml") || strings.Contains(response, "&lt;rss") {
-			log.Printf("Detected XML/RSS response for URL: %s", decodedURL)
-			// Remove the HTML wrapper if present
-			if strings.Contains(response, "<html>") {
-				log.Printf("Found HTML wrapper, attempting to extract XML content")
-				start := strings.Index(response, "&lt;")
-				end := strings.LastIndex(response, "&gt;") + 4
-				if start >= 0 && end > start {
-					log.Printf("Extracting XML content from position %d to %d", start, end)
-					response = response[start:end]
-				} else {
-					log.Printf("Could not find XML content boundaries in HTML wrapper")
-				}
-			} else {
-				log.Printf("No HTML wrapper found, processing raw response")
-			}
-			// Decode HTML entities
-			log.Printf("Decoding HTML entities in response")
-			response = html.UnescapeString(response)
-			w.Header().Set("Content-Type", "application/xml")
-			log.Printf("Response processed and ready to send as XML")
-		} else {
-			log.Printf("Response is not XML/RSS, sending as HTML")
-			w.Header().Set("Content-Type", "text/html")
-		}
-
-		// Write the response using the appropriate writer (compressed or not)
-		if _, err := writer.Write([]byte(response)); err != nil {
-			log.Printf("Error writing response: %v", err)
-			http.Error(w, "Error writing response", http.StatusInternalServerError)
-			return
-		}
-	}
 }
 
 func main() {
-	// Get configuration from environment variables with defaults
-	port := "38080"
-	if p := os.Getenv("PORT"); p != "" {
-		port = p
+	port := getenv("PORT", "8080")
+	flsEndpoint := getenv("FLS_ENDPOINT", "http://localhost:8191/v1")
+	mitm := getenv("MITM", "") != "" // leave off unless you install a trusted CA cert
+
+	// Transport for proxying normal HTTP(S) requests.
+	transport := &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          200,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
+		// If you implement MITM, you would set a custom Dial/TLS handshake here.
 	}
 
-	flsEndpoint := "http://localhost:8191/v1"
-	if e := os.Getenv("FLS_ENDPOINT"); e != "" {
-		flsEndpoint = e
+	proxy := &http.Server{
+		Addr: ":" + port,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Handle HTTPS tunnels.
+			if r.Method == http.MethodConnect {
+				if !mitm {
+					handleConnectTunnel(w, r) // pure tunnel; cannot use FLS
+					return
+				}
+				// MITM mode would go here (terminate TLS with your CA and proxy upstream).
+				http.Error(w, "MITM not implemented in this example", http.StatusNotImplemented)
+				return
+			}
+
+			// Forward-proxy requests arrive in absolute-form. If not, try to fix up.
+			target := r.URL
+			if !target.IsAbs() {
+				u, err := url.ParseRequestURI(r.RequestURI)
+				if err == nil && u.IsAbs() {
+					target = u
+				}
+			}
+			if !target.IsAbs() {
+				http.Error(w, "proxy requires absolute-form URL", http.StatusBadRequest)
+				return
+			}
+
+			// Create upstream request (copy headers, but normalize hop-by-hop).
+			outReq := r.Clone(r.Context())
+			outReq.RequestURI = "" // required by net/http client
+			outReq.URL = target
+			cleanHopHeaders(outReq.Header)
+
+			// Optional tracing/logging.
+			trace := &httptrace.ClientTrace{
+				GotFirstResponseByte: func() { log.Printf("Recv first byte from %s", target.Host) },
+			}
+			outReq = outReq.WithContext(httptrace.WithClientTrace(outReq.Context(), trace))
+
+			resp, err := transport.RoundTrip(outReq)
+			if err != nil {
+				http.Error(w, fmt.Sprintf("upstream error: %v", err), http.StatusBadGateway)
+				return
+			}
+			defer resp.Body.Close()
+
+			// If we hit a CF/anti-bot wall and you want to try FLS, detect it and fetch via FLS.
+			if looksLikeChallenge(resp) {
+				bodySolved, hdrs, status, flsErr := fetchViaFLS(r.Context(), flsEndpoint, target.String())
+				if flsErr != nil {
+					http.Error(w, fmt.Sprintf("FLS error: %v", flsErr), http.StatusBadGateway)
+					return
+				}
+				for k, v := range hdrs {
+					for _, vv := range v {
+						w.Header().Add(k, vv)
+					}
+				}
+				w.WriteHeader(status)
+				_, _ = w.Write(bodySolved)
+				return
+			}
+
+			// Normal path: relay response transparently.
+			copyHeaders(w.Header(), resp.Header)
+			w.WriteHeader(resp.StatusCode)
+			_, _ = io.Copy(w, resp.Body)
+		}),
+		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	http.HandleFunc("/", handler(flsEndpoint))
-	log.Printf("Starting proxy server on :%s (FlareSolverr endpoint: %s)\n", port, flsEndpoint)
-	if err := http.ListenAndServe(":"+port, nil); err != nil {
-		log.Fatal(err)
+	log.Printf("HTTP forward proxy on :%s (FLS: %s)", port, flsEndpoint)
+	if err := proxy.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("proxy error: %v", err)
 	}
+}
+
+func getenv(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func cleanHopHeaders(h http.Header) {
+	// Remove hop-by-hop headers per RFC 7230 §6.1.
+	for _, k := range []string{
+		"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
+		"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
+	} {
+		h.Del(k)
+	}
+	// Remove headers listed in Connection.
+	if c := h.Get("Connection"); c != "" {
+		for _, f := range strings.Split(c, ",") {
+			h.Del(textproto.CanonicalMIMEHeaderKey(strings.TrimSpace(f)))
+		}
+	}
+}
+
+func copyHeaders(dst, src http.Header) {
+	for k, vv := range src {
+		for _, v := range vv {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func handleConnectTunnel(w http.ResponseWriter, r *http.Request) {
+	// Raw TCP tunnel for HTTPS.
+	hij, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijacking not supported", http.StatusInternalServerError)
+		return
+	}
+	clientConn, clientRw, err := hij.Hijack()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		return
+	}
+	defer clientConn.Close()
+
+	targetConn, err := net.DialTimeout("tcp", r.Host, 10*time.Second)
+	if err != nil {
+		_, _ = clientRw.WriteString("HTTP/1.1 502 Bad Gateway\r\n\r\n")
+		_ = clientRw.Flush()
+		return
+	}
+	defer targetConn.Close()
+
+	_, _ = clientRw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+	_ = clientRw.Flush()
+
+	errc := make(chan error, 2)
+	go func() { _, e := io.Copy(targetConn, clientConn); errc <- e }()
+	go func() { _, e := io.Copy(clientConn, targetConn); errc <- e }()
+	<-errc // exit when either side closes
+}
+
+func looksLikeChallenge(resp *http.Response) bool {
+	if resp.StatusCode == 403 || resp.StatusCode == 503 {
+		// Heuristics for CF/BotFight. You can refine with Set-Cookie or Server headers.
+		if strings.Contains(strings.ToLower(resp.Header.Get("Server")), "cloudflare") ||
+			strings.Contains(strings.ToLower(resp.Header.Get("Set-Cookie")), "__cf") {
+			return true
+		}
+	}
+	return false
+}
+
+func fetchViaFLS(ctx context.Context, flsEndpoint, targetURL string) ([]byte, http.Header, int, error) {
+	payload, _ := json.Marshal(FLSReq{
+		Cmd:        "request.get",
+		URL:        targetURL,
+		MaxTimeout: 60000,
+	})
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, flsEndpoint, bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: 70 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	var fr FLSResp
+	if err := json.Unmarshal(raw, &fr); err != nil {
+		return nil, nil, 0, fmt.Errorf("unmarshal: %w", err)
+	}
+	if fr.Solution.Response == "" {
+		return nil, nil, 0, fmt.Errorf("no response from FLS (%s)", fr.Status)
+	}
+
+	// Minimal headers; you may propagate more from fr.Solution.Headers.
+	h := http.Header{}
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("X-Shrug", "debug")
+	return []byte(fr.Solution.Response), h, fr.Solution.Status, nil
 }

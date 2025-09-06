@@ -1,0 +1,10 @@
+.git
+.github
+Dockerfile
+docker-compose*.yml
+**/*.swp
+**/*.tmp
+bin/
+dist/
+out/
+build/
