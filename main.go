@@ -120,6 +120,7 @@ func main() {
 			// Normal path: relay response transparently.
 			copyHeaders(w.Header(), resp.Header)
 			w.WriteHeader(resp.StatusCode)
+			w.Header().Add("X-Shrug", "debug=true")
 			_, _ = io.Copy(w, resp.Body)
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -235,6 +236,6 @@ func fetchViaFLS(ctx context.Context, flsEndpoint, targetURL string) ([]byte, ht
 	// Minimal headers; you may propagate more from fr.Solution.Headers.
 	h := http.Header{}
 	h.Set("Content-Type", "text/html; charset=utf-8")
-	h.Set("X-Shrug", "debug")
+	h.Set("X-Shrug", "debug:fls=true")
 	return []byte(fr.Solution.Response), h, fr.Solution.Status, nil
 }
