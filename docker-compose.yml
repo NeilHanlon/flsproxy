@@ -15,8 +15,13 @@ services:
     environment:
       - PORT=8080
       - FLS_ENDPOINT=http://flaresolverr:8191/v1
-    ports:
-      - "8080"
+    labels:
+      - "traefik.enable=true"
+      - "traefik.tcp.routers.go-proxy.entrypoints=websecure"
+      - "traefik.tcp.routers.go-proxy.rule=HostSNI(`${PROXY_DOMAIN}`)"
+      - "traefik.tcp.routers.go-proxy.tls.passthrough=true"
+      - "traefik.tcp.services.go-proxy-svc.loadbalancer.server.port=8080"
+      - "traefik.tcp.routers.go-proxy.service=go-proxy-svc"
     depends_on:
       - flaresolverr
     restart: unless-stopped
